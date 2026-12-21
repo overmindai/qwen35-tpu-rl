@@ -1,0 +1,115 @@
+# Single-Host TPU v6e-8 Config for Qwen/Qwen3.5-9B
+# Pure BF16 rollout + Full-Weight FP32 master weights / FP32 AdamW / FP32 lm_head (zero quantization).
+# Parameterized via environment variables — no hardcoded cloud projects or buckets.
+
+model:
+  hf_repo_id: "Qwen/Qwen3.5-9B"
+  hf_commit_sha: "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+  maxtext_model_name: "qwen3.5-9b"
+  architecture: "MaxTextForCausalLM"
+  use_multimodal: false
+  use_mrope: true
+  vocab_size: 248320
+  num_layers: 32
+  num_kv_heads: 4
+  head_dim: 256
+  gdn_chunk_size: 64
+  use_tokamax_gdn: true
+
+runtime_stack:
+  container_image: "us-docker.pkg.dev/cloud-tpu-images/maxtext-images/tpu_post_training@sha256:12d4fcffd53f065740ddd5167951ed51f5769aba3cf298671967143c88a96afb"
+  container_tag: "0.2.7"
+  maxtext_sha: "ff317a9e8767"
+  tunix_sha: "f7a8f211c203"
+  tpu_inference_sha: "56fa4c6069837a6937303a9aff37736aa7c4c39c"
+  vllm_sha: "4a1620a09aba0cd771a186b81e973707c0ecbb07"
+  tokamax_version: "0.0.19"
+  maxtext_rl_yml_path: "/opt/maxtext-overlay/src/maxtext/configs/post_train/rl.yml"
+
+paths:
+  hf_model_dir: "${HF_MODEL_DIR:-/dev/shm/qwen3.5-9b-hf}"
+  orbax_items_path: "${ORBAX_ITEMS_PATH:-/dev/shm/qwen3.5-9b-orbax/0/items}"
+  xla_cache_uri: "${TPU_XLA_CACHE_URI:-/tmp/xla-cache/v6e-qwen35-9b}"
+
+hardware:
+  accelerator_type: "v6e-8"
+  chips_per_vm: 8
+  usable_hbm_gib_per_chip: 31.24
+  runtime_version: "v2-alpha-tpuv6e"
+  # Secure Boot enables Linux integrity lockdown, blocking vbar_control_agent PCI BAR mmap (EPERM).
+  shielded_secure_boot: false
+
+precision_and_sharding:
+  use_pathways: false
+  scan_layers: true
+  attention: "autoselected"
+  trainer_dtype: "bfloat16"
+  trainer_weight_dtype: "float32"
+  logits_dot_in_fp32: true
+  cast_logits_to_fp32: true
+  ici_tensor_parallelism: 4
+  ici_fsdp_parallelism: 2
+  remat_policy: "custom"
+  decoder_layer_input_remat: "device"
+  gdn_in_proj_kernel_order: true
+  # Empirical HBM operating law on v6e-8 (31.24 GiB/chip usable):
+  #   <= 32,768 tokens/microbatch (8k x B=4, 16k x B=2): qkv_proj=device (10.5k-12.3k tok/s, 12.7 GiB/chip)
+  #   65,536 tokens/microbatch (32k x B=2):              qkv_proj=remat  (8.66k tok/s, 12.7 GiB/chip)
+  #   > 65,536 tokens/microbatch:                        use gradient accumulation
+  trainer_bucket_policies:
+    8192:
+      batch_size: 4
+      qkv_proj_remat: "device"
+      max_active_per_row: 1280
+      lm_head_chunk_size: 1024
+    16384:
+      batch_size: 2
+      qkv_proj_remat: "device"
+      max_active_per_row: 2560
+      lm_head_chunk_size: 1024
+    32768:
+      batch_size: 2
+      qkv_proj_remat: "remat"
+      max_active_per_row: 5120
+      lm_head_chunk_size: 1024
+
+rollout:
+  dtype: "bfloat16"
+  kv_cache_dtype: "auto"
+  enable_prefix_caching: true
+  prefix_cache_retention_interval: 64
+  enable_continue_decode: true
+  max_decode_steps: 16
+  async_scheduling: true
+  free_kv_cache_during_weight_sync: true
+  reshard_chunk_size: 16
+  hbm_utilization_colocated: 0.78
+  hbm_utilization_serving: 0.85
+  min_release_hbm_drop_gb: 30.0
+  default_layout: "layout_a"
+  layouts:
+    layout_a:
+      data_parallel_size: 1
+      tensor_parallel_size: 8
+      enable_dp_attention: true
+      attn_dp_size: 2
+      expected_mesh_attn_dp: 2
+      expected_mesh_model: 4
+      max_num_seqs: 64
+    layout_a_serving:
+      data_parallel_size: 1
+      tensor_parallel_size: 8
+      enable_dp_attention: true
+      attn_dp_size: 2
+      expected_mesh_attn_dp: 2
+      expected_mesh_model: 4
+      # 96 avoids Mamba's 125-slot queueing ceiling while keeping ~3 GiB/chip headroom at hbm_util=0.85.
+      max_num_seqs: 96
+    layout_a0:
+      data_parallel_size: 1
+      tensor_parallel_size: 8
+      enable_dp_attention: false
+      attn_dp_size: null
+      expected_mesh_attn_dp: 1
+      expected_mesh_model: 8
+      max_num_seqs: 64

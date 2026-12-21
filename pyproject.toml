@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "qwen35-tpu-rl"
+version = "0.1.0"
+description = "Single-host TPU v6e-8 full-weight FP32 multi-turn RL & SFT utilities for hybrid Gated DeltaNet + attention models (Qwen3.5-9B) on MaxText, Tunix, vLLM/tpu-inference, and Tokamax."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [{ name = "Overmind Research" }]
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+]
+
+[project.urls]
+Homepage = "https://overmind.computer/research/single-host-hybrid-rl-v6e"
+Repository = "https://github.com/overmindai/qwen35-tpu-rl"
+Documentation = "https://github.com/overmindai/qwen35-tpu-rl#readme"
+
+[project.optional-dependencies]
+jax-cpu = [
+    "jax>=0.4.35",
+    "optax>=0.2.4",
+]
+bridge = [
+    "aiohttp>=3.10",
+    "httpx>=0.27",
+    "pyarrow>=18.0",
+]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-PyYAML>=6.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qwen35_tpu_rl"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+strict_optional = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
