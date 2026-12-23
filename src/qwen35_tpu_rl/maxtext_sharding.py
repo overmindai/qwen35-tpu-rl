@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +68,7 @@ def assert_fp32_trainer_and_opt(actor_model: Any, optimizer: Any) -> dict[str, A
     }
 
 
-def build_maxtext_rl_config(
+def build_maxtext_rl_argv(
     config: dict[str, Any],
     orbax_items: str,
     *,
@@ -85,19 +86,11 @@ def build_maxtext_rl_config(
     per_device_batch_size: int = 1,
     remat_policy: str | None = None,
     qkv_proj_remat: str = "remat",
+    attn_proj_remat: str | None = None,
     gdn_in_proj_kernel_order: bool = True,
     packing: bool = False,
-) -> Any:
-    """Build a MaxText RLConfig inheriting `rl.yml`'s 32k `logical_axis_rules` and GDN `qkv_proj` remat.
-
-    Key findings encoded here:
-      - Always inherit `rl.yml` (shards activation_embed, activation_vocab, embed_vocab, and
-        gdn_head -> 12.7 GiB/chip at 32k).
-      - Explicitly pass `qkv_proj=<remat|device>` alongside `query_proj`/`key_proj`/`value_proj` because
-        Qwen3.5's 24 Gated DeltaNet layers tag their fused projection as `qkv_proj`.
-    """
-    from maxtext.configs import pyconfig, types
-
+) -> list[str]:
+    """Construct MaxText RLConfig CLI argv with independent attention vs. GDN `qkv_proj` remat knobs."""
     ps = config["precision_and_sharding"]
     hw = config["hardware"]
     model_cfg = config["model"]
@@ -107,6 +100,7 @@ def build_maxtext_rl_config(
     w_dtype = weight_dtype or str(ps["trainer_weight_dtype"])
     tokamax_flag = bool(model_cfg["use_tokamax_gdn"]) if use_tokamax_gdn is None else use_tokamax_gdn
     eff_remat = str(remat_policy or ps["remat_policy"])
+    eff_attn_remat = qkv_proj_remat if attn_proj_remat is None else attn_proj_remat
     yml_path = str(stack["maxtext_rl_yml_path"])
 
     argv: list[str] = [
@@ -140,9 +134,9 @@ def build_maxtext_rl_config(
         argv.extend(
             [
                 f"decoder_layer_input={decoder_input_remat}",
-                f"query_proj={qkv_proj_remat}",
-                f"key_proj={qkv_proj_remat}",
-                f"value_proj={qkv_proj_remat}",
+                f"query_proj={eff_attn_remat}",
+                f"key_proj={eff_attn_remat}",
+                f"value_proj={eff_attn_remat}",
                 f"qkv_proj={qkv_proj_remat}",
             ]
         )
@@ -160,6 +154,60 @@ def build_maxtext_rl_config(
                 f"vllm_additional_config={json.dumps(vllm_additional_config or {})}",
             ]
         )
+    return argv
+
+
+def build_maxtext_rl_config(
+    config: dict[str, Any],
+    orbax_items: str,
+    *,
+    max_target_length: int,
+    decoder_input_remat: str = "device",
+    weight_dtype: str | None = None,
+    use_tokamax_gdn: bool | None = None,
+    gdn_float32_compute: bool = False,
+    for_rl_rollout: bool = False,
+    hf_model_dir: Path | None = None,
+    vllm_additional_config: dict[str, Any] | None = None,
+    layout_cfg: dict[str, Any] | None = None,
+    enable_prefix_caching: bool = True,
+    hbm_utilization: float = 0.78,
+    per_device_batch_size: int = 1,
+    remat_policy: str | None = None,
+    qkv_proj_remat: str = "remat",
+    attn_proj_remat: str | None = None,
+    gdn_in_proj_kernel_order: bool = True,
+    packing: bool = False,
+) -> Any:
+    """Build a MaxText RLConfig inheriting `rl.yml`'s sharding rules and projection remat controls.
+
+    When `attn_proj_remat` is omitted, `query_proj`/`key_proj`/`value_proj` follow `qkv_proj_remat`
+    (matching our original sweep). Pass both explicitly to isolate the 8 attention layers from
+    Qwen3.5-9B's 24 Gated DeltaNet layers (`qkv_proj`).
+    """
+    from maxtext.configs import pyconfig, types
+
+    argv = build_maxtext_rl_argv(
+        config,
+        orbax_items,
+        max_target_length=max_target_length,
+        decoder_input_remat=decoder_input_remat,
+        weight_dtype=weight_dtype,
+        use_tokamax_gdn=use_tokamax_gdn,
+        gdn_float32_compute=gdn_float32_compute,
+        for_rl_rollout=for_rl_rollout,
+        hf_model_dir=hf_model_dir,
+        vllm_additional_config=vllm_additional_config,
+        layout_cfg=layout_cfg,
+        enable_prefix_caching=enable_prefix_caching,
+        hbm_utilization=hbm_utilization,
+        per_device_batch_size=per_device_batch_size,
+        remat_policy=remat_policy,
+        qkv_proj_remat=qkv_proj_remat,
+        attn_proj_remat=attn_proj_remat,
+        gdn_in_proj_kernel_order=gdn_in_proj_kernel_order,
+        packing=packing,
+    )
     return pyconfig.initialize(argv, config_class=types.RLConfig)
 
 
@@ -176,6 +224,47 @@ def resolve_hbm_utilization(
     return float(default_util if hbm_utilization is None else hbm_utilization)
 
 
+def build_rollout_vllm_kwargs(
+    rollout_cfg: Mapping[str, Any],
+    *,
+    enable_prefix_caching: bool = True,
+    prefix_cache_retention_interval: int | None = None,
+    num_gpu_blocks_override: int | None = None,
+    max_num_batched_tokens: int | None = None,
+    block_size: int | None = None,
+) -> dict[str, Any]:
+    """Construct vLLM kwargs for `MaxTextForCausalLM` with explicit stress-probe overrides."""
+    vllm_kwargs: dict[str, Any] = {
+        "hf_overrides": {"architectures": ["MaxTextForCausalLM"]},
+        "enable_prefix_caching": bool(enable_prefix_caching),
+        "dtype": str(rollout_cfg["dtype"]),
+        "kv_cache_dtype": str(rollout_cfg["kv_cache_dtype"]),
+        "disable_log_stats": False,
+    }
+    if enable_prefix_caching:
+        eff_retention = (
+            int(rollout_cfg["prefix_cache_retention_interval"])
+            if prefix_cache_retention_interval is None
+            else int(prefix_cache_retention_interval)
+        )
+        if eff_retention < 0:
+            raise ValueError(f"prefix_cache_retention_interval must be >= 0, got {eff_retention}")
+        vllm_kwargs["prefix_cache_retention_interval"] = eff_retention
+    if num_gpu_blocks_override is not None:
+        if int(num_gpu_blocks_override) <= 0:
+            raise ValueError(f"num_gpu_blocks_override must be > 0, got {num_gpu_blocks_override}")
+        vllm_kwargs["num_gpu_blocks_override"] = int(num_gpu_blocks_override)
+    if max_num_batched_tokens is not None:
+        if int(max_num_batched_tokens) <= 0:
+            raise ValueError(f"max_num_batched_tokens must be > 0, got {max_num_batched_tokens}")
+        vllm_kwargs["max_num_batched_tokens"] = int(max_num_batched_tokens)
+    if block_size is not None:
+        if int(block_size) <= 0:
+            raise ValueError(f"block_size must be > 0, got {block_size}")
+        vllm_kwargs["block_size"] = int(block_size)
+    return vllm_kwargs
+
+
 def boot_maxtext_vllm_rollout(
     config: dict[str, Any],
     hf_model_dir: Path,
@@ -188,6 +277,11 @@ def boot_maxtext_vllm_rollout(
     server_mode: bool = False,
     create_optimizer_first: bool = True,
     learning_rate: float = 5e-6,
+    prefix_cache_retention_interval: int | None = None,
+    num_gpu_blocks_override: int | None = None,
+    max_model_len: int | None = None,
+    max_num_batched_tokens: int | None = None,
+    block_size: int | None = None,
 ) -> tuple[Any, Any, Any, Any, Any, Any]:
     """Boot MaxTextVllmRollout cleanly with FP32 actor/optimizer initialized first and verified mesh axes.
 
@@ -205,6 +299,9 @@ def boot_maxtext_vllm_rollout(
     eff_util = resolve_hbm_utilization(
         r_cfg, create_optimizer_first=create_optimizer_first, hbm_utilization=hbm_utilization
     )
+    eff_max_model_len = 32768 if max_model_len is None else int(max_model_len)
+    if eff_max_model_len < 512:
+        raise ValueError(f"max_model_len must be >= 512, got {eff_max_model_len}")
     tokenizer = AutoTokenizer.from_pretrained(str(hf_model_dir), trust_remote_code=False)
 
     sharding_strategy: dict[str, Any] = {"enable_dp_attention": bool(layout["enable_dp_attention"])}
@@ -227,7 +324,7 @@ def boot_maxtext_vllm_rollout(
     cfg = build_maxtext_rl_config(
         config,
         orbax_items,
-        max_target_length=32768,
+        max_target_length=eff_max_model_len,
         decoder_input_remat=str(ps["decoder_layer_input_remat"]),
         weight_dtype=trainer_weight_dtype,
         for_rl_rollout=True,
@@ -247,20 +344,19 @@ def boot_maxtext_vllm_rollout(
         with mesh:
             optimizer = nnx.Optimizer(actor_model, optax.adamw(learning_rate=learning_rate), wrt=nnx.Param)
 
-    vllm_kwargs: dict[str, Any] = {
-        "hf_overrides": {"architectures": ["MaxTextForCausalLM"]},
-        "enable_prefix_caching": bool(enable_prefix_caching),
-        "dtype": str(r_cfg["dtype"]),
-        "kv_cache_dtype": str(r_cfg["kv_cache_dtype"]),
-        "disable_log_stats": False,
-    }
-    if enable_prefix_caching:
-        vllm_kwargs["prefix_cache_retention_interval"] = int(r_cfg["prefix_cache_retention_interval"])
+    vllm_kwargs = build_rollout_vllm_kwargs(
+        r_cfg,
+        enable_prefix_caching=enable_prefix_caching,
+        prefix_cache_retention_interval=prefix_cache_retention_interval,
+        num_gpu_blocks_override=num_gpu_blocks_override,
+        max_num_batched_tokens=max_num_batched_tokens,
+        block_size=block_size,
+    )
 
     rollout_cfg = base_rollout.RolloutConfig(
         max_tokens_to_generate=256,
-        max_prompt_length=32512,
-        kv_cache_size=32768,
+        max_prompt_length=max(256, eff_max_model_len - 256),
+        kv_cache_size=eff_max_model_len,
         temperature=0.7,
         top_p=0.95,
         return_logprobs=True,
@@ -288,7 +384,7 @@ def boot_maxtext_vllm_rollout(
         mesh=mesh,
         rollout_config=rollout_cfg,
         maxtext_config=cfg,
-        cache_config_or_size=32768,
+        cache_config_or_size=eff_max_model_len,
     )
 
     r_mesh = getattr(rollout._sampler, "mesh", None) or getattr(rollout, "mesh", None)
@@ -301,47 +397,111 @@ def boot_maxtext_vllm_rollout(
     return rollout, actor_model, optimizer, tokenizer, rollout_cfg, mesh
 
 
-def build_release_src_state(actor_model: Any, rollout: Any) -> tuple[dict[str, Any], int]:
-    """Unroll scanned actor nnx.Param state and align leading prefix keys to rollout transformer_state."""
+def _flatten_nested_keys(tree: Any, prefix: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
+    if isinstance(tree, Mapping):
+        out: dict[tuple[str, ...], Any] = {}
+        for k, v in tree.items():
+            out.update(_flatten_nested_keys(v, (*prefix, str(k))))
+        return out
+    return {prefix: tree}
+
+
+def align_release_key_tree(
+    unrolled_src: Mapping[str, Any],
+    tgt_flat_keys: set[tuple[str, ...]],
+    *,
+    require_exact_target_match: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Strip wrapper roots, align leading prefix to sampler keys, and report full key-set diagnostics."""
+    core: Any = unrolled_src
+    while isinstance(core, Mapping) and len(core) == 1 and next(iter(core)) in ("base", "model"):
+        if "decoder" in core or "token_embedder" in core:
+            break
+        core = next(iter(core.values()))
+
+    prefix: tuple[str, ...] = ()
+    for k in sorted(tgt_flat_keys):
+        if "decoder" in k:
+            prefix = k[: k.index("decoder")]
+            break
+
+    wrapped: Any = core
+    for part in reversed(prefix):
+        wrapped = {part: wrapped}
+
+    src_keys = set(_flatten_nested_keys(wrapped).keys())
+    matched = src_keys & tgt_flat_keys
+    missing_target = sorted("/".join(k) for k in (tgt_flat_keys - src_keys))
+    extra_src = sorted("/".join(k) for k in (src_keys - tgt_flat_keys))
+    diag: dict[str, Any] = {
+        "prefix": list(prefix),
+        "matched_keys": len(matched),
+        "expected_target_keys": len(tgt_flat_keys),
+        "missing_target_keys_count": len(missing_target),
+        "missing_target_keys_sample": missing_target[:10],
+        "extra_src_keys_count": len(extra_src),
+        "extra_src_keys_sample": extra_src[:10],
+    }
+    if require_exact_target_match and missing_target:
+        raise RuntimeError(
+            f"align_release_key_tree missing {len(missing_target)} sampler keys: {missing_target[:5]}"
+        )
+    if len(matched) == 0:
+        raise RuntimeError(f"align_release_key_tree matched 0 keys (prefix={prefix})")
+    return wrapped, diag
+
+
+def build_release_src_state(
+    actor_model: Any,
+    rollout: Any,
+    *,
+    require_exact_target_match: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Unroll scanned actor nnx.Param state, align leading prefix to rollout, and return key-set diagnostics."""
     from flax import nnx
     from maxtext.integration.vllm.maxtext_vllm_rollout import unroll_nested_block_scan
     from tunix.generate import utils as tunix_gen_utils
 
     unrolled = unroll_nested_block_scan(nnx.state(actor_model, nnx.Param))
-    core = unrolled
-    while isinstance(core, dict) and len(core) == 1 and next(iter(core)) in ("base", "model"):
-        if "decoder" in core or "token_embedder" in core:
-            break
-        core = next(iter(core.values()))
-
     tgt_flat = tunix_gen_utils._flatten_state(rollout._sampler.transformer_state)
-    prefix: tuple[Any, ...] = ()
-    for k in tgt_flat:
-        if "decoder" in k:
-            prefix = k[: k.index("decoder")]
-            break
-    wrapped: Any = core
-    for part in reversed(prefix):
-        wrapped = {part: wrapped}
-
-    src_flat = tunix_gen_utils._flatten_state(wrapped)
-    matched = set(src_flat.keys()) & set(tgt_flat.keys())
-    if len(matched) < 100:
-        raise RuntimeError(f"build_release_src_state matched only {len(matched)} keys (prefix={prefix})")
-    return wrapped, len(matched)
+    tgt_keys = {tuple(str(p) for p in k) for k in tgt_flat}
+    wrapped, diag = align_release_key_tree(
+        unrolled, tgt_keys, require_exact_target_match=require_exact_target_match
+    )
+    if diag["matched_keys"] < 100:
+        raise RuntimeError(
+            f"build_release_src_state matched only {diag['matched_keys']}/{diag['expected_target_keys']} keys "
+            f"(prefix={diag['prefix']}, missing={diag['missing_target_keys_sample'][:3]})"
+        )
+    return wrapped, diag
 
 
-def release_rollout_verified(rollout: Any, actor_model: Any, *, min_drop_gb: float = 30.0) -> dict[str, Any]:
-    """Free rollout KV cache and weights with matched unrolled keys and fail-closed HBM drop check."""
+def release_rollout_verified(
+    rollout: Any,
+    actor_model: Any,
+    *,
+    min_drop_gb: float = 30.0,
+    require_exact_target_match: bool = False,
+) -> dict[str, Any]:
+    """Free rollout caches and weights with aligned unrolled keys and full key-set + HBM diagnostics."""
     before = snapshot_hbm_gb()
-    src_state, matched_keys = build_release_src_state(actor_model, rollout)
+    src_state, key_diag = build_release_src_state(
+        actor_model, rollout, require_exact_target_match=require_exact_target_match
+    )
     rollout.release_for_training(free_weights=True, src_state=src_state)
     after = snapshot_hbm_gb()
     drop_gb = round(before["total_in_use_gb"] - after["total_in_use_gb"], 3)
     if drop_gb < min_drop_gb:
-        raise RuntimeError(f"release_for_training freed only {drop_gb} GB (< {min_drop_gb} GB; matched={matched_keys})")
+        raise RuntimeError(
+            f"release_for_training freed only {drop_gb} GB (< {min_drop_gb} GB; "
+            f"matched={key_diag['matched_keys']}/{key_diag['expected_target_keys']})"
+        )
     return {
-        "matched_param_keys": matched_keys,
+        "matched_param_keys": key_diag["matched_keys"],
+        "expected_target_keys": key_diag["expected_target_keys"],
+        "missing_target_keys_count": key_diag["missing_target_keys_count"],
+        "missing_target_keys_sample": key_diag["missing_target_keys_sample"],
+        "extra_src_keys_count": key_diag["extra_src_keys_count"],
         "hbm_before_release_gb": before["total_in_use_gb"],
         "hbm_after_release_gb": after["total_in_use_gb"],
         "hbm_freed_gb": drop_gb,

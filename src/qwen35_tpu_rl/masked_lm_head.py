@@ -1,6 +1,7 @@
 """Pure-FP32 masked lm_head, sequence packing, optimizer pre-sharding, and Orbax checkpoint utilities.
 
-All helpers preserve exact FP32 master weights, FP32 AdamW state, and FP32 output-head log-softmax math.
+Helpers keep master parameters, AdamW moments, and output-head log-softmax in FP32 while gathering
+active loss positions before projection.
 """
 
 from __future__ import annotations
@@ -82,11 +83,13 @@ def masked_fp32_sequence_logprobs(
     decoder_segment_ids: jax.Array | None = None,
     pad_id: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
-    """Compute exact FP32 per-token logprobs ONLY at `loss_mask > 0` positions with static XLA shapes.
+    """Compute FP32 per-token logprobs only at `loss_mask > 0` positions with static XLA shapes.
 
     In multi-turn SFT/RL where 80-90% of a 16k-32k sequence is prompt or tool observation (`loss_mask == 0`),
     gathering only active positions per row before the 248,320-way FP32 output head cuts lm_head FLOPs by
-    5-8x while preserving exact forward values and exact gradients.
+    5-8x. The gather-before-projection transform is algebraically equivalent to masking after projection:
+    in pure FP32 on CPU it matches the full projection to `< 1e-5` on every gradient leaf, while on TPU
+    with BF16 hidden states different chunk sizes can alter MXU reduction order (see `reproducers/README.md`).
 
     Key TPU systems details:
       1. Appends one dummy column at index `pred_len` so unused `fill_value=pred_len` slots never collide
@@ -98,7 +101,7 @@ def masked_fp32_sequence_logprobs(
 
     Returns:
       (logprobs_full, overflow_tokens):
-        - logprobs_full: float32 `[B, L - 1]`, exact logprobs where `loss_mask > 0` and 0.0 elsewhere.
+        - logprobs_full: float32 `[B, L - 1]`, FP32 logprobs where `loss_mask > 0` and 0.0 elsewhere.
         - overflow_tokens: int32 scalar count of active tokens exceeding the padded cap (must be 0).
     """
     bsz, seq_len = token_ids.shape
@@ -248,6 +251,92 @@ def preshard_optimizer_on_mesh(optimizer: Any, mesh: Any) -> dict[str, Any]:
     aligned = jax.tree_util.tree_map_with_path(_align, state)
     nnx.update(optimizer, aligned)
     return {"presharded_leaf_count": len(fixed_paths), "presharded_paths": fixed_paths[:16]}
+
+
+class _HostOptLeaf:
+    """Host-RAM snapshot of a single optimizer state leaf paired with its original TPU sharding."""
+
+    __slots__ = ("value", "sharding")
+
+    def __init__(self, value: np.ndarray, sharding: Any) -> None:
+        self.value = value
+        self.sharding = sharding
+
+
+def delete_jax_tree(tree: Any) -> int:
+    """Deterministically free HBM buffers for all live JAX arrays in a pytree."""
+    if tree is None:
+        return 0
+    deleted = 0
+    for leaf in jax.tree_util.tree_leaves(tree):
+        del_fn = getattr(leaf, "delete", None)
+        if not callable(del_fn):
+            continue
+        is_del = getattr(leaf, "is_deleted", None)
+        try:
+            if callable(is_del) and is_del():
+                continue
+            del_fn()
+            deleted += 1
+        except Exception:
+            pass
+    return deleted
+
+
+def _get_optimizer_state_filter(nnx_mod: Any) -> Any:
+    return getattr(nnx_mod, "OptimizerState", None) or getattr(getattr(nnx_mod, "optimizer", None), "OptState", None)
+
+
+def offload_optimizer_state_to_host(optimizer: Any) -> Any | None:
+    """Move FP32 AdamW OptState (`mu`/`nu`/`count`/`step`) to host RAM and immediately free HBM.
+
+    Preserves bit-exact FP32 optimizer math while reclaiming ~8.32 GiB/chip (~66.6 GiB host-wide
+    on `v6e-8` for Qwen3.5-9B) during colocated backward passes and vLLM KV cache restoration.
+    Works around XLA's `S(5)` nested-scan activation-offload bitcast error on scanned GDN layers.
+    """
+    if optimizer is None:
+        return None
+    from flax import nnx
+
+    opt_filter = _get_optimizer_state_filter(nnx)
+    state = nnx.state(optimizer, opt_filter) if opt_filter is not None else nnx.state(optimizer)
+    offloaded_any = False
+
+    def _to_host(leaf: Any) -> Any:
+        nonlocal offloaded_any
+        sh = getattr(leaf, "sharding", None)
+        del_fn = getattr(leaf, "delete", None)
+        if sh is None or not callable(del_fn):
+            return leaf
+        is_del = getattr(leaf, "is_deleted", None)
+        if callable(is_del) and is_del():
+            return leaf
+        host_val = np.array(jax.device_get(leaf), copy=True)
+        del_fn()
+        offloaded_any = True
+        return _HostOptLeaf(host_val, sh)
+
+    snapshot = jax.tree_util.tree_map(_to_host, state)
+    return snapshot if offloaded_any else None
+
+
+def restore_optimizer_state_from_host(optimizer: Any, snapshot: Any | None) -> None:
+    """Restore bit-exact FP32 AdamW OptState leaves from host RAM back to their original HBM shardings."""
+    if optimizer is None or snapshot is None:
+        return
+    from flax import nnx
+
+    def _from_host(item: Any) -> Any:
+        if isinstance(item, _HostOptLeaf):
+            return jax.device_put(item.value, item.sharding)
+        return item
+
+    restored = jax.tree_util.tree_map(
+        _from_host,
+        snapshot,
+        is_leaf=lambda x: isinstance(x, _HostOptLeaf),
+    )
+    nnx.update(optimizer, restored)
 
 
 def save_nnx_params_orbax(model: Any, save_dir: Path | str) -> str:

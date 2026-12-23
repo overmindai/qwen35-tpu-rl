@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 
 from qwen35_tpu_rl.masked_lm_head import (
     build_packed_batch,
     chunked_fp32_sequence_logprobs,
+    delete_jax_tree,
     masked_fp32_sequence_logprobs,
+    offload_optimizer_state_to_host,
+    restore_optimizer_state_from_host,
 )
 
 
@@ -112,3 +118,59 @@ def test_build_packed_batch_resets_positions_masks_boundaries_and_aligns() -> No
     # Loss mask active strictly inside segments (positions 0,1 and 8,9,10) and zero across every boundary
     expected_mask = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
     assert batch["loss_mask"][0].tolist() == expected_mask
+
+
+def test_delete_jax_tree_frees_buffers_idempotently() -> None:
+    arr_a = jnp.ones((4, 4), dtype=jnp.float32) + 1.0
+    arr_b = jnp.zeros((2, 3), dtype=jnp.float32) + 2.0
+    tree = {"a": arr_a, "nested": [arr_b, None, "non-array"]}
+    assert delete_jax_tree(tree) == 2
+    assert arr_a.is_deleted() and arr_b.is_deleted()
+    # Second call is a clean no-op on already-deleted buffers.
+    assert delete_jax_tree(tree) == 0
+    assert delete_jax_tree(None) == 0
+
+
+def test_opt_state_host_offload_preserves_bit_exact_fp32_adamw(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offloading & restoring FP32 AdamW state between updates must match continuous on-device AdamW bit-for-bit."""
+
+    class _FakeOpt:
+        def __init__(self, state: Any) -> None:
+            self.opt_state = state
+
+    fake_nnx = types.ModuleType("flax.nnx")
+    fake_nnx.OptimizerState = object  # type: ignore[attr-defined]
+    fake_nnx.state = lambda opt, _filt=None: opt.opt_state  # type: ignore[attr-defined]
+    fake_nnx.update = lambda opt, new_state: setattr(opt, "opt_state", new_state)  # type: ignore[attr-defined]
+    fake_flax = types.ModuleType("flax")
+    fake_flax.nnx = fake_nnx  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flax", fake_flax)
+    monkeypatch.setitem(sys.modules, "flax.nnx", fake_nnx)
+
+    tx = optax.adamw(learning_rate=1e-3)
+    p_ref = _make_toy_params()
+    p_off = jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), p_ref)
+    opt_ref = _FakeOpt(tx.init(p_ref))
+    opt_off = _FakeOpt(tx.init(p_off))
+
+    rng = np.random.default_rng(77)
+    for _ in range(3):
+        grads = {
+            k: jnp.asarray(rng.standard_normal(v.shape), dtype=jnp.float32) * 0.1 for k, v in p_ref.items()
+        }
+        # Continuous on-device reference step
+        upd_ref, opt_ref.opt_state = tx.update(grads, opt_ref.opt_state, p_ref)
+        p_ref = optax.apply_updates(p_ref, upd_ref)
+
+        # Offloaded host-RAM round-trip step
+        snap = offload_optimizer_state_to_host(opt_off)
+        assert snap is not None
+        assert all(
+            leaf.is_deleted() for leaf in jax.tree_util.tree_leaves(opt_off.opt_state) if hasattr(leaf, "is_deleted")
+        )
+        restore_optimizer_state_from_host(opt_off, snap)
+        upd_off, opt_off.opt_state = tx.update(grads, opt_off.opt_state, p_off)
+        p_off = optax.apply_updates(p_off, upd_off)
+
+    for k in p_ref:
+        np.testing.assert_array_equal(np.asarray(p_off[k]), np.asarray(p_ref[k]))

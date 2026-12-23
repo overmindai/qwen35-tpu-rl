@@ -11,3 +11,4 @@ build/
 *.parquet
 *.json
 !configs/*.json
+!results/*.json

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,11 @@ import pyarrow.parquet as pq
 import pytest
 
 from qwen35_tpu_rl.config import load_config
-from qwen35_tpu_rl.maxtext_sharding import resolve_hbm_utilization
+from qwen35_tpu_rl.maxtext_sharding import (
+    align_release_key_tree,
+    build_maxtext_rl_argv,
+    resolve_hbm_utilization,
+)
 from qwen35_tpu_rl.rollout_bridge import OpenAITitoBridgeServer, UpstreamResponse, run_with_bridge
 from qwen35_tpu_rl.schemas import (
     parse_session_id,
@@ -118,6 +124,118 @@ def test_load_config_expands_empty_env_var_to_default(monkeypatch: pytest.Monkey
     monkeypatch.setenv("HF_MODEL_DIR", "")
     cfg = load_config()
     assert cfg["paths"]["hf_model_dir"] == "/dev/shm/qwen3.5-9b-hf"
+
+
+def test_build_maxtext_rl_argv_supports_independent_attn_and_qkv_remat() -> None:
+    cfg = load_config()
+    coupled = build_maxtext_rl_argv(cfg, "/dev/shm/ckpt", max_target_length=32768, qkv_proj_remat="remat")
+    assert "query_proj=remat" in coupled and "key_proj=remat" in coupled and "value_proj=remat" in coupled
+    assert "qkv_proj=remat" in coupled
+
+    split = build_maxtext_rl_argv(
+        cfg, "/dev/shm/ckpt", max_target_length=32768, attn_proj_remat="device", qkv_proj_remat="remat"
+    )
+    assert "query_proj=device" in split and "key_proj=device" in split and "value_proj=device" in split
+    assert "qkv_proj=remat" in split
+
+
+class _ReadOnlyMapping(Mapping[str, Any]):
+    """Non-dict Mapping mimicking Flax NNX State / FrozenDict containers."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+def test_align_release_key_tree_detects_single_missing_target_key() -> None:
+    unrolled = _ReadOnlyMapping(
+        {
+            "base": _ReadOnlyMapping(
+                {
+                    "decoder": _ReadOnlyMapping({"layers_0": {"w": 1}, "layers_1": {"w": 2}}),
+                    "token_embedder": {"emb": 3},
+                }
+            )
+        }
+    )
+    tgt_keys = {
+        ("model", "decoder", "layers_0", "w"),
+        ("model", "decoder", "layers_1", "w"),
+        ("model", "token_embedder", "emb"),
+    }
+    wrapped, diag = align_release_key_tree(unrolled, tgt_keys, require_exact_target_match=True)
+    assert "model" in wrapped
+    assert diag["matched_keys"] == 3 and diag["missing_target_keys_count"] == 0
+
+    tgt_with_extra = tgt_keys | {("model", "decoder", "layers_2", "w")}
+    _, partial = align_release_key_tree(unrolled, tgt_with_extra, require_exact_target_match=False)
+    assert partial["matched_keys"] == 3 and partial["missing_target_keys_count"] == 1
+    with pytest.raises(RuntimeError, match="missing 1 sampler keys"):
+        align_release_key_tree(unrolled, tgt_with_extra, require_exact_target_match=True)
+
+
+def test_setup_script_quotes_aiohttp_and_exports_xla_cache_uri() -> None:
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "scripts" / "setup_tpu_vm.sh").read_text(encoding="utf-8")
+    assert "-e TPU_XLA_CACHE_URI=" in script
+    assert "'aiohttp>=3.10'" in script
+    assert "curl -fsSL --retry 3" in script
+
+
+def test_sanitized_results_json_load_and_contain_no_private_strings() -> None:
+    root = Path(__file__).resolve().parents[1]
+    disallowed_rx = re.compile(
+        r"(?:gs|s3)://|/users/|project-[0-9a-f]{4,}|\bspot_"
+        r"|\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b",
+        re.I,
+    )
+    allowed_exact_strings = {
+        "Qwen/Qwen3.5-9B",
+        "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+        "2026-12-21",
+        "2026-12-22",
+        "tpu",
+        "TPU v6 lite",
+        "layout_a",
+        "layout_a_serving",
+        "layout_a0",
+        "rl.yml",
+        "base.yml",
+        "XLA nested-scan S(5) bitcast bug",
+        "float32",
+        "device",
+        "remat",
+        "full",
+        "64/64",
+        "48/64",
+    }
+
+    def _collect_strings(obj: Any) -> list[str]:
+        if isinstance(obj, str):
+            return [obj]
+        if isinstance(obj, list):
+            return [s for item in obj for s in _collect_strings(item)]
+        if isinstance(obj, dict):
+            return [s for k, v in obj.items() if k != "schema_note" for s in _collect_strings(v)]
+        return []
+
+    for name in ("stage_a_v2_metrics.json", "overnight_v6e_metrics.json", "colocated_32k_rloo_metrics.json"):
+        raw = (root / "results" / name).read_text(encoding="utf-8")
+        assert disallowed_rx.search(raw) is None, f"Disallowed private pattern matched in {name}"
+        data = json.loads(raw)
+        assert data["model_id"] == "Qwen/Qwen3.5-9B"
+        for val in _collect_strings(data):
+            assert val in allowed_exact_strings or val.startswith("RESOURCE_EXHAUSTED: Ran out of memory on HBM"), (
+                f"Unexpected string literal in {name}: {val!r}"
+            )
 
 
 def test_dual_mode_bridge_compaction_rotation_and_parquet(tmp_path: Path) -> None:

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-checks:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies (CPU JAX + bridge + dev)
+        run: uv sync --python ${{ matrix.python-version }} --extra jax-cpu --extra bridge --extra dev
+
+      - name: Lint (ruff)
+        run: uv run --python ${{ matrix.python-version }} --extra dev ruff check src benchmarks tests
+
+      - name: Type-check (mypy)
+        run: uv run --python ${{ matrix.python-version }} --extra dev mypy src benchmarks tests
+
+      - name: Unit tests (pytest)
+        run: uv run --python ${{ matrix.python-version }} --extra jax-cpu --extra bridge --extra dev pytest -v
+
+      - name: Offline prefix-cache stress CLI dry-run
+        run: uv run --python ${{ matrix.python-version }} --extra jax-cpu python benchmarks/bench_prefix_cache_stress.py --dry-run > /dev/null

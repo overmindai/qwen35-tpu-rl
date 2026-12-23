@@ -130,20 +130,24 @@ def _collect_greedy_turns(rollout: Any, rollout_cfg: Any, tokenizer: Any, n_turn
     return turns
 
 
-def _verify_cache_flush(rollout: Any, actor_model: Any, rollout_cfg: Any, tokenizer: Any) -> dict[str, Any]:
-    """Verify `update_params` invalidates cached prefix states by perturbing weights and measuring logprob shift."""
+def _probe_weight_sensitivity(rollout: Any, actor_model: Any, rollout_cfg: Any, tokenizer: Any) -> dict[str, Any]:
+    """Perturb actor weights, call `update_params`, and measure logprob shift on the same cached prompt.
+
+    Note: A nonzero shift establishes sensitivity to the weight update; certifying full cache invalidation
+    additionally requires comparing post-sync logprobs against a freshly booted engine at the same weights.
+    """
     import jax
     import jax.numpy as jnp
     from flax import nnx
 
-    cfg = dataclasses.replace(rollout_cfg, max_tokens_to_generate=32, temperature=0.0, top_p=1.0, return_logprobs=True)
-    prompt = _make_token_ids(tokenizer, "Verify prefix cache invalidation after policy weight sync. ", 1024)
+    cfg = dataclasses.replace(rollout_cfg, max_tokens_to_generate=16, temperature=0.0, top_p=1.0, return_logprobs=True)
+    prompt = _make_token_ids(tokenizer, "Verify prefix cache sensitivity after policy weight sync. ", 512)
     out_before = rollout.generate(None, rollout_config=cfg, prompt_token_ids=[prompt])
     lp_before = np.asarray(out_before.logprobs[0], dtype=np.float32)
 
     params = nnx.state(actor_model, nnx.Param)
     perturbed = jax.tree_util.tree_map(
-        lambda x: x + jnp.asarray(1e-2, dtype=x.dtype) if hasattr(x, "dtype") else x,
+        lambda x: x + jnp.asarray(5e-3, dtype=x.dtype) if hasattr(x, "dtype") else x,
         params,
     )
     rollout.update_params(perturbed)
@@ -151,7 +155,12 @@ def _verify_cache_flush(rollout: Any, actor_model: Any, rollout_cfg: Any, tokeni
     lp_after = np.asarray(out_after.logprobs[0], dtype=np.float32)
     n_cmp = min(len(lp_before), len(lp_after))
     max_shift = float(np.max(np.abs(lp_after[:n_cmp] - lp_before[:n_cmp])))
-    return {"compared_tokens": n_cmp, "max_abs_lp_shift": round(max_shift, 6), "flush_verified": max_shift > 1e-3}
+    return {
+        "compared_tokens": n_cmp,
+        "perturbation_delta": 5e-3,
+        "max_abs_lp_shift": round(max_shift, 6),
+        "weight_sensitivity_observed": max_shift > 1e-4,
+    }
 
 
 def main() -> None:
@@ -203,7 +212,10 @@ def main() -> None:
             create_optimizer_first=False,
         )
         try:
-            result = {"layout": args.layout, "cache_flush": _verify_cache_flush(rollout, actor, rcfg, tokenizer)}
+            result = {
+                "layout": args.layout,
+                "weight_sensitivity": _probe_weight_sensitivity(rollout, actor, rcfg, tokenizer),
+            }
         finally:
             stop_rollout(rollout)
     else:

@@ -63,6 +63,7 @@ $DOCKER run -d \
   -v "${REPO_DIR}:/workspace/qwen35-tpu-rl" \
   -e JAX_COMPILATION_CACHE_DIR="${JAX_XLA_URI}" \
   -e VLLM_XLA_CACHE_PATH="${VLLM_XLA_URI}" \
+  -e TPU_XLA_CACHE_URI="${XLA_CACHE_URI}" \
   -e JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES=0 \
   -e JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=1.0 \
   -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
@@ -78,17 +79,17 @@ echo "[setup] Overlaying matched maxtext@${MAXTEXT_SHA}, tunix@${TUNIX_SHA}, tpu
 $DOCKER exec "$CONTAINER_NAME" bash -lc "
   set -euo pipefail
   mkdir -p /opt/maxtext-overlay /opt/tunix-overlay /opt/tpu-inference-overlay /opt/vllm-overlay
-  curl -sSL https://github.com/AI-Hypercomputer/maxtext/archive/${MAXTEXT_SHA}.tar.gz \
+  curl -fsSL --retry 3 https://github.com/AI-Hypercomputer/maxtext/archive/${MAXTEXT_SHA}.tar.gz \
     | tar -xz --strip-components=1 -C /opt/maxtext-overlay
-  curl -sSL https://github.com/google/tunix/archive/${TUNIX_SHA}.tar.gz \
+  curl -fsSL --retry 3 https://github.com/google/tunix/archive/${TUNIX_SHA}.tar.gz \
     | tar -xz --strip-components=1 -C /opt/tunix-overlay
-  curl -sSL https://github.com/vllm-project/tpu-inference/archive/${TPU_INF_SHA}.tar.gz \
+  curl -fsSL --retry 3 https://github.com/vllm-project/tpu-inference/archive/${TPU_INF_SHA}.tar.gz \
     | tar -xz --strip-components=1 -C /opt/tpu-inference-overlay
-  curl -sSL https://github.com/vllm-project/vllm/archive/${VLLM_SHA}.tar.gz \
+  curl -fsSL --retry 3 https://github.com/vllm-project/vllm/archive/${VLLM_SHA}.tar.gz \
     | tar -xz --strip-components=1 -C /opt/vllm-overlay
   pip install --no-cache-dir --no-deps tokamax==${TOKAMAX_VER}
   python3 -c 'import httpx' >/dev/null 2>&1 || pip install --no-cache-dir httpx==0.28.1
-  python3 -c 'import aiohttp' >/dev/null 2>&1 || pip install --no-cache-dir aiohttp>=3.10
+  python3 -c 'import aiohttp' >/dev/null 2>&1 || pip install --no-cache-dir 'aiohttp>=3.10'
   python3 -c 'import pyarrow' >/dev/null 2>&1 || pip install --no-cache-dir pyarrow==19.0.1
   python3 - <<'PY'
 import pathlib, sysconfig

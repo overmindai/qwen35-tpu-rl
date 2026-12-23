@@ -9,14 +9,14 @@ description = "Single-host TPU v6e-8 full-weight FP32 multi-turn RL & SFT utilit
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
-authors = [{ name = "Overmind Research" }]
+authors = [{ name = "Aditya Joshi" }]
 dependencies = [
     "numpy>=1.26",
     "pyyaml>=6.0",
 ]
 
 [project.urls]
-Homepage = "https://overmind.computer/research/single-host-hybrid-rl-v6e"
+Homepage = "https://github.com/overmindai/qwen35-tpu-rl"
 Repository = "https://github.com/overmindai/qwen35-tpu-rl"
 Documentation = "https://github.com/overmindai/qwen35-tpu-rl#readme"
 

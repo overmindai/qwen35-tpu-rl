@@ -50,12 +50,17 @@ precision_and_sharding:
   ici_tensor_parallelism: 4
   ici_fsdp_parallelism: 2
   remat_policy: "custom"
+  # Note: Do NOT set decoder_layer_input_remat: "offload" on scanned Qwen3.5 GDN layers —
+  # XLA raises a post-optimization S(5) vs S(0) bitcast ICE. For colocated 2x32k FP32 RLOO,
+  # use remat_policy: "full" + FP32 AdamW OptState host-RAM offload (offload_optimizer_state_to_host),
+  # which reclaims 8.32 GiB/chip (16.89 GiB/chip standalone / 29.34 GiB/chip colocated peak).
   decoder_layer_input_remat: "device"
   gdn_in_proj_kernel_order: true
-  # Empirical HBM operating law on v6e-8 (31.24 GiB/chip usable):
-  #   <= 32,768 tokens/microbatch (8k x B=4, 16k x B=2): qkv_proj=device (10.5k-12.3k tok/s, 12.7 GiB/chip)
-  #   65,536 tokens/microbatch (32k x B=2):              qkv_proj=remat  (8.66k tok/s, 12.7 GiB/chip)
-  #   > 65,536 tokens/microbatch:                        use gradient accumulation
+  # Measured single-host v6e-8 (31.24 GiB/chip usable) training shapes:
+  #   2 x 16,384 (32,768 pos, 15% active): save projections  -> 10,533 pos/s (12.67 GiB/chip peak_bytes_in_use)
+  #   2 x 32,768 (65,536 pos, 15% active): recompute projs   ->  8,662 pos/s (12.73 GiB/chip peak_bytes_in_use)
+  #   4 x 32,768 / 8 x 16,384 (131k pos):  compile-time OOM  -> use gradient accumulation
+  # Note: peak_bytes_in_use reflects persistent PJRT allocator residency, not XLA's scoped HLO temporary arena.
   trainer_bucket_policies:
     8192:
       batch_size: 4
@@ -77,6 +82,8 @@ rollout:
   dtype: "bfloat16"
   kv_cache_dtype: "auto"
   enable_prefix_caching: true
+  # 64 was used in the Dec 21-22 non-evicting runs; set 0 (semantic checkpoints only) when testing
+  # under Mamba pool churn to avoid unwritten interior GDN checkpoints (vllm-project/tpu-inference#3628).
   prefix_cache_retention_interval: 64
   enable_continue_decode: true
   max_decode_steps: 16
@@ -103,7 +110,7 @@ rollout:
       attn_dp_size: 2
       expected_mesh_attn_dp: 2
       expected_mesh_model: 4
-      # 96 avoids Mamba's 125-slot queueing ceiling while keeping ~3 GiB/chip headroom at hbm_util=0.85.
+      # 96 stays below the ~125-slot align-mode Mamba pool estimate at hbm_util=0.85.
       max_num_seqs: 96
     layout_a0:
       data_parallel_size: 1
