@@ -1,6 +1,5 @@
 # qwen35-tpu-rl
 
-[![CI](https://github.com/overmindai/qwen35-tpu-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/overmindai/qwen35-tpu-rl/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 Single-host Google Cloud TPU Trillium (`v6e-8`, `31.24 GiB/chip` usable HBM) systems utilities, benchmarks, prefix-caching stress probes, dual-mode OpenAI HTTP TITO bridge, and sanitized scalar telemetry for **full-parameter FP32 on-policy RL** and **hybrid-attention BF16 serving** of `Qwen/Qwen3.5-9B` (24 Gated DeltaNet layers + 8 full-attention layers, `248,320` vocab) on **MaxText**, **Tunix**, **vLLM / `tpu-inference`**, and **OpenXLA Tokamax**.

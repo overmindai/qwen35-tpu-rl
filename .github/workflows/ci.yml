@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
+  # Re-enable `push: { branches: [main] }` and `pull_request:` once org Actions billing is active.
 
 jobs:
   cpu-checks:
